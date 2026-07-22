@@ -17,12 +17,14 @@ clap = { version = "4.5.54", features = ["derive"] }
 color-eyre = "0.6"
 crossterm = "0.29"
 itertools = "0.15"
-ratatui = { workspace = true, default-features = true, features = ["unstable-widget-ref"] }
+ratatui = { workspace = true, default-features = true, features = [
+  "unstable-widget-ref",
+] }
 tracing = "0.1.37"
 tracing-error = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 time = { version = "0.3.44", features = ["formatting", "macros"] }
-tui-markdown.workspace = true
+tui-markdown = { workspace = true, features = ["highlight-code"] }
 
 [[bin]]
 name = "mdr"

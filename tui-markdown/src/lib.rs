@@ -37,8 +37,8 @@ use std::vec;
 use ansi_to_tui::IntoText;
 use itertools::Itertools;
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel,
-    Options as ParseOptions, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, Options as ParseOptions,
+    Parser, Tag, TagEnd,
 };
 use ratatui_core::style::{Style, Stylize};
 use ratatui_core::text::{Line, Span, Text};
@@ -760,7 +760,7 @@ fn render_row<'a>(
         let (left, right) = match alignments.get(column) {
             Some(Alignment::Right) => (padding, 0),
             Some(Alignment::Center) => (padding / 2, padding - padding / 2),
-            _ => (0, padding),
+            Some(Alignment::Left) | Some(Alignment::None) | None => (0, padding),
         };
         spans.push(Span::raw(format!(" {}", " ".repeat(left))));
         if let Some(cell) = cell {
