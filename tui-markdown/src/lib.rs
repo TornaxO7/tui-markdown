@@ -37,8 +37,8 @@ use std::vec;
 use ansi_to_tui::IntoText;
 use itertools::Itertools;
 use pulldown_cmark::{
-    BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, Options as ParseOptions, Parser,
-    Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel,
+    Options as ParseOptions, Parser, Tag, TagEnd,
 };
 use ratatui_core::style::{Style, Stylize};
 use ratatui_core::text::{Line, Span, Text};
@@ -89,6 +89,7 @@ where
     parse_opts.insert(ParseOptions::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     parse_opts.insert(ParseOptions::ENABLE_SUPERSCRIPT);
     parse_opts.insert(ParseOptions::ENABLE_SUBSCRIPT);
+    parse_opts.insert(ParseOptions::ENABLE_TABLES);
     let parser = Parser::new_ext(input, parse_opts);
 
     let mut writer = TextWriter::new(parser, options.styles.clone());
@@ -142,6 +143,44 @@ impl<'a> HeadingMeta<'a> {
     }
 }
 
+// State collected while parsing a table, rendered once the table ends.
+struct TableState<'a> {
+    /// Column alignments from the table header.
+    alignments: Vec<Alignment>,
+
+    /// Cells of the header row.
+    header: Vec<Line<'a>>,
+
+    /// Cells of each body row.
+    rows: Vec<Vec<Line<'a>>>,
+
+    /// Cells of the row currently being parsed.
+    current_cells: Vec<Line<'a>>,
+
+    /// Spans of the cell currently being parsed.
+    current_cell: Vec<Span<'a>>,
+
+    /// Whether the current row is the header row.
+    in_header: bool,
+
+    /// Whether a cell is currently being parsed.
+    in_cell: bool,
+}
+
+impl<'a> TableState<'a> {
+    fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            header: vec![],
+            rows: vec![],
+            current_cells: vec![],
+            current_cell: vec![],
+            in_header: false,
+            in_cell: false,
+        }
+    }
+}
+
 struct TextWriter<'a, I, S: StyleSheet> {
     /// Iterator supplying events.
     iter: I,
@@ -179,6 +218,9 @@ struct TextWriter<'a, I, S: StyleSheet> {
     /// Whether we are inside a metadata block.
     in_metadata_block: bool,
 
+    /// State of the table currently being parsed, if any.
+    table: Option<TableState<'a>>,
+
     needs_newline: bool,
 }
 
@@ -207,6 +249,7 @@ where
             styles,
             heading_meta: None,
             in_metadata_block: false,
+            table: None,
         }
     }
 
@@ -251,10 +294,10 @@ where
             Tag::List(start_index) => self.start_list(start_index),
             Tag::Item => self.start_item(),
             Tag::FootnoteDefinition(_) => warn!("Footnote definition not yet supported"),
-            Tag::Table(_) => warn!("Table not yet supported"),
-            Tag::TableHead => warn!("Table head not yet supported"),
-            Tag::TableRow => warn!("Table row not yet supported"),
-            Tag::TableCell => warn!("Table cell not yet supported"),
+            Tag::Table(alignments) => self.start_table(alignments),
+            Tag::TableHead => self.start_table_head(),
+            Tag::TableRow => self.start_table_row(),
+            Tag::TableCell => self.start_table_cell(),
             Tag::Emphasis => self.push_inline_style(Style::new().italic()),
             Tag::Strong => self.push_inline_style(Style::new().bold()),
             Tag::Strikethrough => self.push_inline_style(Style::new().crossed_out()),
@@ -279,10 +322,10 @@ where
             TagEnd::List(_is_ordered) => self.end_list(),
             TagEnd::Item => {}
             TagEnd::FootnoteDefinition => {}
-            TagEnd::Table => {}
-            TagEnd::TableHead => {}
-            TagEnd::TableRow => {}
-            TagEnd::TableCell => {}
+            TagEnd::Table => self.end_table(),
+            TagEnd::TableHead => self.end_table_row(),
+            TagEnd::TableRow => self.end_table_row(),
+            TagEnd::TableCell => self.end_table_cell(),
             TagEnd::Emphasis => self.pop_inline_style(),
             TagEnd::Strong => self.pop_inline_style(),
             TagEnd::Strikethrough => self.pop_inline_style(),
@@ -531,6 +574,109 @@ where
         self.code_highlighter = None;
     }
 
+    fn start_table(&mut self, alignments: Vec<Alignment>) {
+        if self.needs_newline {
+            self.push_line(Line::default());
+            self.needs_newline = false;
+        }
+        self.table = Some(TableState::new(alignments));
+    }
+
+    fn start_table_head(&mut self) {
+        if let Some(table) = &mut self.table {
+            table.in_header = true;
+            table.current_cells.clear();
+        }
+        self.needs_newline = false;
+    }
+
+    fn start_table_row(&mut self) {
+        if let Some(table) = &mut self.table {
+            table.current_cells.clear();
+        }
+        self.needs_newline = false;
+    }
+
+    fn start_table_cell(&mut self) {
+        if let Some(table) = &mut self.table {
+            table.current_cell.clear();
+            table.in_cell = true;
+        }
+        self.needs_newline = false;
+    }
+
+    fn end_table_cell(&mut self) {
+        if let Some(table) = &mut self.table {
+            table.in_cell = false;
+            let spans = std::mem::take(&mut table.current_cell);
+            table.current_cells.push(Line::from(spans));
+        }
+    }
+
+    fn end_table_row(&mut self) {
+        if let Some(table) = &mut self.table {
+            let cells = std::mem::take(&mut table.current_cells);
+            if table.in_header {
+                table.header = cells;
+                table.in_header = false;
+            } else {
+                table.rows.push(cells);
+            }
+        }
+    }
+
+    fn end_table(&mut self) {
+        if let Some(table) = self.table.take() {
+            for line in self.render_table(table) {
+                self.push_line(line);
+            }
+        }
+        self.needs_newline = true;
+    }
+
+    /// Render the collected table cells into fixed-width lines with pipe borders.
+    fn render_table(&self, table: TableState<'a>) -> Vec<Line<'a>> {
+        let border_style = self.styles.table_border();
+        let header_style = self.styles.table_header();
+
+        let column_count = table
+            .alignments
+            .len()
+            .max(table.header.len())
+            .max(table.rows.iter().map(Vec::len).max().unwrap_or(0));
+
+        let mut widths = vec![0; column_count];
+        for row in std::iter::once(&table.header).chain(&table.rows) {
+            for (column, cell) in row.iter().enumerate() {
+                widths[column] = widths[column].max(cell.width());
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(render_border(&widths, '┌', '┬', '┐', border_style));
+        if !table.header.is_empty() {
+            lines.push(render_row(
+                &table.header,
+                &widths,
+                &table.alignments,
+                Some(header_style),
+                border_style,
+            ));
+            lines.push(render_border(&widths, '├', '┼', '┤', border_style));
+        }
+        for row in &table.rows {
+            lines.push(render_row(
+                row,
+                &widths,
+                &table.alignments,
+                None,
+                border_style,
+            ));
+        }
+        lines.push(render_border(&widths, '└', '┴', '┘', border_style));
+        lines
+    }
+
     #[instrument(level = "trace", skip(self))]
     fn push_inline_style(&mut self, style: Style) {
         let current_style = self.inline_styles.last().copied().unwrap_or_default();
@@ -564,6 +710,13 @@ where
 
     #[instrument(level = "trace", skip(self))]
     fn push_span(&mut self, span: Span<'a>) {
+        // Inside a table cell, buffer spans until the cell ends.
+        if let Some(table) = &mut self.table {
+            if table.in_cell {
+                table.current_cell.push(span);
+                return;
+            }
+        }
         if let Some(line) = self.text.lines.last_mut() {
             line.push_span(span);
         } else {
@@ -586,6 +739,61 @@ where
             self.push_span(")".into());
         }
     }
+}
+
+/// Render a table row into a fixed-width line: `│ cell │ cell │`.
+///
+/// Cells are padded to the column width according to their alignment. `content_style`, when
+/// `Some`, is patched onto the cell content spans (used for the header row).
+fn render_row<'a>(
+    cells: &[Line<'a>],
+    widths: &[usize],
+    alignments: &[Alignment],
+    content_style: Option<Style>,
+    border_style: Style,
+) -> Line<'a> {
+    let mut spans = vec![Span::styled("│", border_style)];
+    for (column, width) in widths.iter().enumerate() {
+        let cell = cells.get(column);
+        let cell_width = cell.map_or(0, Line::width);
+        let padding = width - cell_width;
+        let (left, right) = match alignments.get(column) {
+            Some(Alignment::Right) => (padding, 0),
+            Some(Alignment::Center) => (padding / 2, padding - padding / 2),
+            _ => (0, padding),
+        };
+        spans.push(Span::raw(format!(" {}", " ".repeat(left))));
+        if let Some(cell) = cell {
+            spans.extend(cell.spans.iter().map(|span| match content_style {
+                Some(style) => Span::styled(span.content.clone(), span.style.patch(style)),
+                None => span.clone(),
+            }));
+        }
+        spans.push(Span::raw(format!("{} ", " ".repeat(right))));
+        spans.push(Span::styled("│", border_style));
+    }
+    Line::from(spans)
+}
+
+/// Render a horizontal table border from box-drawing characters.
+///
+/// `left`, `junction` and `right` select the border kind, e.g. `┌───┬───┐` for the top border
+/// or `├───┼───┤` for the separator between the header and the body.
+fn render_border(
+    widths: &[usize],
+    left: char,
+    junction: char,
+    right: char,
+    border_style: Style,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(left.to_string(), border_style)];
+    for width in widths {
+        spans.push(Span::styled("─".repeat(width + 2), border_style));
+        spans.push(Span::styled(junction.to_string(), border_style));
+    }
+    spans.pop();
+    spans.push(Span::styled(right.to_string(), border_style));
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -1045,5 +1253,161 @@ mod tests {
                 Span::from(")")
             ]))
         );
+    }
+
+    mod table {
+        use pretty_assertions::assert_eq;
+
+        use super::*;
+
+        const BORDER: Style = Style::new().dim();
+        const HEADER: Style = Style::new().bold();
+
+        fn border(left: &str, junction: &str, right: &str, widths: &[usize]) -> Line<'static> {
+            let mut spans = vec![Span::styled(left.to_string(), BORDER)];
+            for width in widths {
+                spans.push(Span::styled("─".repeat(width + 2), BORDER));
+                spans.push(Span::styled(junction.to_string(), BORDER));
+            }
+            spans.pop();
+            spans.push(Span::styled(right.to_string(), BORDER));
+            Line::from(spans)
+        }
+
+        fn cell(content: &str, style: Style) -> Vec<Span<'static>> {
+            vec![
+                Span::styled("│", BORDER),
+                Span::raw(" "),
+                Span::styled(content.to_string(), style),
+                Span::raw(" "),
+            ]
+        }
+
+        #[rstest]
+        fn simple(_with_tracing: DefaultGuard) {
+            let mut expected_header = cell("A", HEADER);
+            expected_header.extend(cell("B", HEADER));
+            let mut expected_body = cell("1", Style::default());
+            expected_body.extend(cell("2", Style::default()));
+            expected_body.push(Span::styled("│", BORDER));
+            expected_header.push(Span::styled("│", BORDER));
+
+            assert_eq!(
+                from_str(indoc! {"
+                    | A | B |
+                    |---|---|
+                    | 1 | 2 |
+                "}),
+                Text::from_iter([
+                    border("┌", "┬", "┐", &[1, 1]),
+                    Line::from_iter(expected_header),
+                    border("├", "┼", "┤", &[1, 1]),
+                    Line::from_iter(expected_body),
+                    border("└", "┴", "┘", &[1, 1]),
+                ])
+            );
+        }
+
+        #[rstest]
+        fn alignment(_with_tracing: DefaultGuard) {
+            assert_eq!(
+                from_str(indoc! {"
+                    | Left | Right | Center |
+                    |:-----|------:|:------:|
+                    | a | b | c |
+                "}),
+                Text::from_iter([
+                    border("┌", "┬", "┐", &[4, 5, 6]),
+                    Line::from_iter([
+                        Span::styled("│", BORDER),
+                        Span::raw(" "),
+                        Span::styled("Left", HEADER),
+                        Span::raw(" "),
+                        Span::styled("│", BORDER),
+                        Span::raw(" "),
+                        Span::styled("Right", HEADER),
+                        Span::raw(" "),
+                        Span::styled("│", BORDER),
+                        Span::raw(" "),
+                        Span::styled("Center", HEADER),
+                        Span::raw(" "),
+                        Span::styled("│", BORDER),
+                    ]),
+                    border("├", "┼", "┤", &[4, 5, 6]),
+                    Line::from_iter([
+                        Span::styled("│", BORDER),
+                        Span::raw(" "),
+                        Span::raw("a"),
+                        Span::raw("    "),
+                        Span::styled("│", BORDER),
+                        Span::raw("     "),
+                        Span::raw("b"),
+                        Span::raw(" "),
+                        Span::styled("│", BORDER),
+                        Span::raw("   "),
+                        Span::raw("c"),
+                        Span::raw("    "),
+                        Span::styled("│", BORDER),
+                    ]),
+                    border("└", "┴", "┘", &[4, 5, 6]),
+                ])
+            );
+        }
+
+        #[rstest]
+        fn inline_styles(_with_tracing: DefaultGuard) {
+            assert_eq!(
+                from_str(indoc! {"
+                    | A |
+                    |---|
+                    | **b** |
+                "}),
+                Text::from_iter([
+                    border("┌", "┬", "┐", &[1]),
+                    Line::from_iter({
+                        let mut spans = cell("A", HEADER);
+                        spans.push(Span::styled("│", BORDER));
+                        spans
+                    }),
+                    border("├", "┼", "┤", &[1]),
+                    Line::from_iter({
+                        let mut spans = cell("b", Style::new().bold());
+                        spans.push(Span::styled("│", BORDER));
+                        spans
+                    }),
+                    border("└", "┴", "┘", &[1]),
+                ])
+            );
+        }
+
+        #[rstest]
+        fn after_paragraph(_with_tracing: DefaultGuard) {
+            assert_eq!(
+                from_str(indoc! {"
+                    Text
+
+                    | A |
+                    |---|
+                    | b |
+                "}),
+                Text::from_iter([
+                    Line::from("Text"),
+                    Line::default(),
+                    border("┌", "┬", "┐", &[1]),
+                    Line::from_iter({
+                        let mut spans = cell("A", HEADER);
+                        spans.push(Span::styled("│", BORDER));
+                        spans
+                    }),
+                    border("├", "┼", "┤", &[1]),
+                    Line::from_iter({
+                        let mut spans = cell("b", Style::default());
+                        spans.push(Span::styled("│", BORDER));
+                        spans
+                    }),
+                    border("└", "┴", "┘", &[1]),
+                ])
+            );
+        }
     }
 }

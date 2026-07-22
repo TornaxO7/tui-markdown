@@ -37,6 +37,12 @@ pub trait StyleSheet: Clone + Send + Sync + 'static {
 
     /// Style for metadata blocks (front matter).
     fn metadata_block(&self) -> Style;
+
+    /// Style for table borders (`|` and `-` separator lines).
+    fn table_border(&self) -> Style;
+
+    /// Style for the table header row content.
+    fn table_header(&self) -> Style;
 }
 
 /// The default style set
@@ -52,6 +58,8 @@ pub trait StyleSheet: Clone + Send + Sync + 'static {
 /// - link: blue, underlined
 /// - blockquote: green
 /// - metadata block: light yellow
+/// - table border: dim
+/// - table header: bold
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultStyleSheet;
 
@@ -86,5 +94,13 @@ impl StyleSheet for DefaultStyleSheet {
 
     fn metadata_block(&self) -> Style {
         Style::new().light_yellow()
+    }
+
+    fn table_border(&self) -> Style {
+        Style::new().dim()
+    }
+
+    fn table_header(&self) -> Style {
+        Style::new().bold()
     }
 }
